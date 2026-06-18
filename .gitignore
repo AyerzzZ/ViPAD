@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+dataset/
+checkpoints/
+test_results/
+logs/
+weight/
+
+.venv/
+venv/
+.vscode/
