@@ -1,4 +1,4 @@
-"""单张图片推理入口：保存并弹出原图、预测热力图和 GT 的组合可视化图。"""
+"""Single-image inference for ViPAD with class-specific threshold lookup."""
 
 import argparse
 import csv
@@ -37,6 +37,45 @@ def setup_seed(seed):
     torch.backends.cudnn.benchmark = False
     os.environ["PYTHONHASHSEED"] = str(seed)
     os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":16:8"
+
+
+def find_threshold_file(args):
+    candidates = []
+    if args.threshold_path:
+        candidates.append(args.threshold_path)
+    candidates.extend([
+        os.path.join(args.save_dir, "mvtec_class_thresholds.csv"),
+        os.path.join("test_mvtec", "mvtec_class_thresholds.csv"),
+        os.path.join("test_results", "vipad_multimodal_visa", "MVTec", "mvtec_class_thresholds.csv"),
+    ])
+    for path in candidates:
+        if path and os.path.exists(path):
+            return path
+    return ""
+
+
+def resolve_threshold(args):
+    threshold_path = find_threshold_file(args)
+    if not threshold_path:
+        return float(args.threshold), "manual", ""
+
+    fallback = None
+    with open(threshold_path, "r", encoding="utf-8-sig", newline="") as csv_file:
+        reader = csv.DictReader(csv_file)
+        for row in reader:
+            class_name = (row.get("class_name") or "").strip()
+            try:
+                threshold = float(row.get("threshold", ""))
+            except ValueError:
+                continue
+            if class_name == args.class_name:
+                return threshold, "class_threshold", threshold_path
+            if class_name == "__global__":
+                fallback = threshold
+
+    if fallback is not None:
+        return fallback, "global_threshold", threshold_path
+    return float(args.threshold), "manual_fallback", threshold_path
 
 
 def load_runtime(args, device):
@@ -106,7 +145,8 @@ def load_gt_mask(gt_path, image_size):
     if not gt_path:
         return np.zeros((image_size, image_size), dtype=np.uint8), "GT: not provided"
     if not os.path.exists(gt_path):
-        raise FileNotFoundError(f"GT mask not found: {gt_path}")
+        print(f"GT mask not found, using a blank GT mask: {gt_path}")
+        return np.zeros((image_size, image_size), dtype=np.uint8), "GT: missing"
 
     gt = Image.open(gt_path).convert("L")
     gt = gt.resize((image_size, image_size), Image.NEAREST)
@@ -249,10 +289,10 @@ def open_visualization(output_path):
         else:
             Image.open(output_path).show()
     except Exception as exc:
-        print(f"可视化图片已保存，但自动弹出失败: {exc}")
+        print(f"Visualization saved, but auto-open failed: {exc}")
 
 
-def save_result_csv(args, score, pred_label, output_image_path):
+def save_result_csv(args, score, threshold, threshold_source, threshold_path, pred_label, output_image_path):
     csv_path = os.path.join(args.save_dir, "single_image_result.csv")
     os.makedirs(args.save_dir, exist_ok=True)
     with open(csv_path, "w", newline="", encoding="utf-8-sig") as csv_file:
@@ -264,22 +304,24 @@ def save_result_csv(args, score, pred_label, output_image_path):
                 "class_name",
                 "anomaly_score",
                 "threshold",
+                "threshold_source",
+                "threshold_path",
                 "pred_label",
                 "visualization_path",
             ],
         )
         writer.writeheader()
-        writer.writerow(
-            {
-                "image_path": args.image_path,
-                "gt_path": args.gt_path or "",
-                "class_name": args.class_name,
-                "anomaly_score": f"{score:.6f}",
-                "threshold": f"{args.threshold:.6f}",
-                "pred_label": pred_label,
-                "visualization_path": output_image_path,
-            }
-        )
+        writer.writerow({
+            "image_path": args.image_path,
+            "gt_path": args.gt_path or "",
+            "class_name": args.class_name,
+            "anomaly_score": f"{score:.6f}",
+            "threshold": f"{threshold:.6f}",
+            "threshold_source": threshold_source,
+            "threshold_path": threshold_path,
+            "pred_label": pred_label,
+            "visualization_path": output_image_path,
+        })
     return csv_path
 
 
@@ -298,7 +340,8 @@ def main(args):
         args.sigma,
         args.topk_ratio,
     )
-    pred_label = "anomaly" if score > args.threshold else "normal"
+    threshold, threshold_source, threshold_path = resolve_threshold(args)
+    pred_label = "anomaly" if score > threshold else "normal"
 
     image_stem = os.path.splitext(os.path.basename(args.image_path))[0]
     output_image_path = os.path.join(
@@ -314,43 +357,55 @@ def main(args):
         gt_title,
         output_image_path,
     )
-    csv_path = save_result_csv(args, score, pred_label, output_image_path)
+    csv_path = save_result_csv(
+        args,
+        score,
+        threshold,
+        threshold_source,
+        threshold_path,
+        pred_label,
+        output_image_path,
+    )
 
-    print(f"预测类别: {pred_label}")
-    print(f"异常分数: {score:.6f}")
-    print(f"可视化图片已保存到: {output_image_path}")
-    print(f"结果 CSV 已保存到: {csv_path}")
+    print(f"Prediction: {pred_label}")
+    print(f"Anomaly score: {score:.6f}")
+    print(f"Threshold: {threshold:.6f} ({threshold_source})")
+    if threshold_path:
+        print(f"Threshold file: {threshold_path}")
+    print(f"Visualization saved to: {output_image_path}")
+    print(f"Result CSV saved to: {csv_path}")
 
     if args.show_visualization:
         open_visualization(output_image_path)
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser("单张图片异常检测推理", add_help=True)
-    parser.add_argument("--image_path", type=str, required=True, help="待推理图片路径")
-    parser.add_argument("--gt_path", type=str, default="", help="可选 GT mask 路径")
-    parser.add_argument("--class_name", type=str, required=True, help="图片所属类别")
-    parser.add_argument("--checkpoint_path", type=str, required=True, help="训练权重路径")
-    parser.add_argument("--save_dir", type=str, default="single_image_results", help="输出目录")
-    parser.add_argument("--device", type=str, default="cuda:0", help="运行设备")
-    parser.add_argument("--image_size", type=int, default=518, help="默认输入尺寸")
-    parser.add_argument("--sigma", type=float, default=4, help="异常图高斯平滑 sigma")
-    parser.add_argument("--topk_ratio", type=float, default=DEFAULT_TOPK_RATIO, help="图像级分数 Top-K 聚合比例")
-    parser.add_argument("--threshold", type=float, default=0.0, help="score 大于该阈值时预测为 anomaly")
-    parser.add_argument("--seed", type=int, default=42, help="随机种子")
-    parser.add_argument("--enable_text_branch", action="store_true", help="权重未保存配置时手动启用文本分支")
+    parser = argparse.ArgumentParser("single image anomaly detection", add_help=True)
+    parser.add_argument("--image_path", type=str, required=True, help="input image path")
+    parser.add_argument("--gt_path", type=str, default="", help="optional GT mask path")
+    parser.add_argument("--class_name", type=str, required=True, help="image class name")
+    parser.add_argument("--checkpoint_path", type=str, required=True, help="checkpoint path")
+    parser.add_argument("--save_dir", type=str, default="single_image_results", help="output directory")
+    parser.add_argument("--device", type=str, default="cuda:0", help="runtime device")
+    parser.add_argument("--image_size", type=int, default=518, help="fallback image size")
+    parser.add_argument("--sigma", type=float, default=4, help="Gaussian smoothing sigma")
+    parser.add_argument("--topk_ratio", type=float, default=DEFAULT_TOPK_RATIO, help="Top-K ratio for image score")
+    parser.add_argument("--threshold", type=float, default=0.0, help="manual fallback threshold")
+    parser.add_argument("--threshold_path", type=str, default="", help="class threshold CSV path")
+    parser.add_argument("--seed", type=int, default=42, help="random seed")
+    parser.add_argument("--enable_text_branch", action="store_true", help="enable text branch if checkpoint lacks config")
     parser.add_argument(
         "--fusion_mode",
         type=str,
         default="dynamic",
         choices=["visual", "text", "fixed", "dynamic"],
-        help="视觉/文本异常图融合方式",
+        help="visual/text map fusion mode",
     )
-    parser.add_argument("--text_fusion_weight", type=float, default=0.35, help="fixed 模式下的文本权重")
+    parser.add_argument("--text_fusion_weight", type=float, default=0.35, help="text weight for fixed fusion")
     parser.add_argument(
         "--show_visualization",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="推理完成后自动弹出组合可视化图片",
+        help="auto-open visualization image after inference",
     )
     main(parser.parse_args())

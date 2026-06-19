@@ -119,6 +119,104 @@ def save_param_sweep_csv(sweep_rows, save_path):
     print(f"参数搜索结果已保存到: {save_path}")
 
 
+def _best_f1_threshold(scores, labels):
+    scores = np.asarray(scores, dtype=np.float64)
+    labels = np.asarray(labels, dtype=np.int32)
+    if scores.size == 0:
+        return 0.0, 0.0, 0.0, 0.0
+
+    unique_scores = np.unique(scores)
+    candidates = [unique_scores[0] - 1e-6]
+    if unique_scores.size > 1:
+        candidates.extend(((unique_scores[:-1] + unique_scores[1:]) / 2.0).tolist())
+    candidates.append(unique_scores[-1] + 1e-6)
+
+    best_threshold = float(candidates[0])
+    best_f1 = -1.0
+    best_precision = 0.0
+    best_recall = 0.0
+    for threshold in candidates:
+        pred = scores > threshold
+        tp = float(np.sum((pred == 1) & (labels == 1)))
+        fp = float(np.sum((pred == 1) & (labels == 0)))
+        fn = float(np.sum((pred == 0) & (labels == 1)))
+        precision = tp / (tp + fp + 1e-8)
+        recall = tp / (tp + fn + 1e-8)
+        f1 = 2.0 * precision * recall / (precision + recall + 1e-8)
+        if f1 > best_f1:
+            best_f1 = f1
+            best_threshold = float(threshold)
+            best_precision = float(precision)
+            best_recall = float(recall)
+
+    return best_threshold, float(best_f1), best_precision, best_recall
+
+
+def save_class_thresholds_csv(class_names, scores, labels, save_path):
+    rows = []
+    class_names = list(class_names)
+    scores = np.asarray(scores, dtype=np.float64)
+    labels = np.asarray(labels, dtype=np.int32)
+
+    for class_name in sorted(set(class_names)):
+        idx = np.asarray([name == class_name for name in class_names], dtype=bool)
+        cls_scores = scores[idx]
+        cls_labels = labels[idx]
+        normal_scores = cls_scores[cls_labels == 0]
+        anomaly_scores = cls_scores[cls_labels == 1]
+
+        if np.unique(cls_labels).size >= 2:
+            threshold, f1, precision, recall = _best_f1_threshold(cls_scores, cls_labels)
+            source = "best_f1"
+        elif normal_scores.size > 0:
+            threshold = float(np.quantile(normal_scores, 0.99))
+            f1, precision, recall = 0.0, 0.0, 0.0
+            source = "normal_p99"
+        else:
+            threshold = float(np.median(cls_scores)) if cls_scores.size else 0.0
+            f1, precision, recall = 0.0, 0.0, 0.0
+            source = "median_fallback"
+
+        rows.append({
+            "class_name": class_name,
+            "threshold": f"{threshold:.8f}",
+            "source": source,
+            "best_f1": f"{f1:.8f}",
+            "precision": f"{precision:.8f}",
+            "recall": f"{recall:.8f}",
+            "normal_count": int(normal_scores.size),
+            "anomaly_count": int(anomaly_scores.size),
+            "normal_mean": f"{normal_scores.mean():.8f}" if normal_scores.size else "",
+            "anomaly_mean": f"{anomaly_scores.mean():.8f}" if anomaly_scores.size else "",
+        })
+
+    global_threshold, global_f1, global_precision, global_recall = _best_f1_threshold(scores, labels)
+    rows.append({
+        "class_name": "__global__",
+        "threshold": f"{global_threshold:.8f}",
+        "source": "best_f1",
+        "best_f1": f"{global_f1:.8f}",
+        "precision": f"{global_precision:.8f}",
+        "recall": f"{global_recall:.8f}",
+        "normal_count": int(np.sum(labels == 0)),
+        "anomaly_count": int(np.sum(labels == 1)),
+        "normal_mean": f"{scores[labels == 0].mean():.8f}" if np.any(labels == 0) else "",
+        "anomaly_mean": f"{scores[labels == 1].mean():.8f}" if np.any(labels == 1) else "",
+    })
+
+    os.makedirs(os.path.dirname(save_path), exist_ok=True)
+    fieldnames = [
+        "class_name", "threshold", "source", "best_f1", "precision", "recall",
+        "normal_count", "anomaly_count", "normal_mean", "anomaly_mean",
+    ]
+    with open(save_path, "w", newline="", encoding="utf-8-sig") as csv_file:
+        writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+    print(f"Class thresholds saved to: {save_path}")
+    return save_path
+
+
 def evaluate_maps_for_params(
     raw_anomaly_maps,
     obj_list,
@@ -408,6 +506,13 @@ def test(args):
 
     metrics_csv_path = os.path.join(args.save_path, f"{args.test_dataset}_metrics.csv")
     save_metrics_csv(metric_headers, metric_rows, metrics_csv_path)
+    thresholds_csv_path = os.path.join(args.save_path, f"{args.test_dataset}_class_thresholds.csv")
+    save_class_thresholds_csv(
+        all_cls_names,
+        fused_scores,
+        all_anomaly_labels,
+        thresholds_csv_path,
+    )
 
     if args.skip_visual_export:
         print("已跳过逐图热力图对比图导出。")

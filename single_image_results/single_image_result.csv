@@ -1,2 +1,0 @@
-﻿image_path,gt_path,class_name,anomaly_score,threshold,pred_label,visualization_path
-D:\Exeperiment\VisualAD-main\dataset\mvtec_anomaly_detection\bottle\test\broken_large\000.png,D:\Exeperiment\VisualAD-main\dataset\mvtec_anomaly_detection\bottle\ground_truth\broken_large\000_mask.png,bottle,4.704425,0.000000,anomaly,D:\Exeperiment\VisualAD-main\ViPAD\single_image_results\000_pred_anomaly_score_4.7044.png
